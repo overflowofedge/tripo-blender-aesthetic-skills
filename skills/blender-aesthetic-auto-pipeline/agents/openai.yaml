@@ -1,0 +1,4 @@
+interface:
+  display_name: "Blender Aesthetic Auto Pipeline"
+  short_description: "Gated 5-stage 3D aesthetic refinement pipeline orchestrator"
+  default_prompt: "Use $blender-aesthetic-auto-pipeline to run the full 5-stage gated aesthetic audit, holistic Lattice contour refinement, HD texture repair, PBR look-dev, and export verification."

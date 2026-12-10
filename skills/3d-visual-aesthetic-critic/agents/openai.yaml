@@ -1,0 +1,4 @@
+interface:
+  display_name: "3D Visual Aesthetic Critic"
+  short_description: "Proactive 3D character aesthetic critic & health auditor"
+  default_prompt: "Use $3d-visual-aesthetic-critic to audit mesh/UV/material health, render Clay/Neutral/Grazing diagnostics, score all 6 aesthetic dimensions, and output a P0-P3 fix ticket."

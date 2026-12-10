@@ -1,0 +1,4 @@
+interface:
+  display_name: "Tripo Blender Holistic Refine"
+  short_description: "Tripo 8K character contour, HD texture & PBR refinement in Blender"
+  default_prompt: "Use $tripo-blender-contour-refine to audit textures/materials, set up full-body and region verification cameras, refine overall silhouette with non-destructive Lattice, and restore HD textures and PBR material separation."
