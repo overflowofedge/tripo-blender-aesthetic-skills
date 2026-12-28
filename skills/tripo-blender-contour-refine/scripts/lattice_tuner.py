@@ -29,6 +29,92 @@ def create_face_protect_group(obj_name: str, group_name: str = "Face_Protect", z
     return vg
 
 
+# Internal metadata distinguishes a lattice created by this helper from a name
+# collision. In particular, never delete an object just because its name matches.
+_REGION_CONFIG = "tripo_region_config"
+_REGION_GROUP = "tripo_region_group"
+
+
+def _finite_float(value, label):
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number") from exc
+    if not math.isfinite(result):
+        raise ValueError(f"{label} must be a finite number")
+    return result
+
+
+def _region_buckets(obj, lower, upper, falloff):
+    """Use undeformed mesh vertices in world Z to keep region membership stable."""
+    if not obj.data.vertices:
+        raise ValueError("The target mesh has no vertices")
+    bpy.context.view_layer.update()
+    matrix = obj.matrix_world
+    min_x = min_y = min_z = math.inf
+    max_x = max_y = max_z = -math.inf
+    heights = []
+    for vertex in obj.data.vertices:
+        x, y, z = matrix @ vertex.co
+        if not all(math.isfinite(value) for value in (x, y, z)):
+            raise ValueError("The target mesh has non-finite coordinates")
+        min_x, max_x = min(min_x, x), max(max_x, x)
+        min_y, max_y = min(min_y, y), max(max_y, y)
+        min_z, max_z = min(min_z, z), max(max_z, z)
+        heights.append(z)
+    height = max_z - min_z
+    if height <= 0.0:
+        raise ValueError("The target mesh must have a positive world-Z height")
+
+    z_bot = min_z + height * lower
+    z_top = min_z + height * upper
+    # Fade only inside internal boundaries; exterior endpoints retain full
+    # weight. A full-height lattice is therefore unrestricted by the ramp.
+    width = min(height * falloff, (z_top - z_bot) * 0.5)
+    buckets = {}
+    for index, z in enumerate(heights):
+        ratio = (z - min_z) / height
+        if ratio < lower or ratio > upper:
+            continue
+        weight = 1.0
+        if width > 0.0:
+            if lower > 0.0:
+                weight = min(weight, (z - z_bot) / width)
+            if upper < 1.0:
+                weight = min(weight, (z_top - z) / width)
+        # Smoothstep avoids a hard seam. Quantise to 1001 levels so high-poly
+        # characters use batched vertex-group writes instead of one per vertex.
+        weight = max(0.0, min(1.0, weight))
+        level = round(1000 * weight * weight * (3.0 - 2.0 * weight))
+        if level:
+            buckets.setdefault(level, []).append(index)
+    if not buckets:
+        raise ValueError("No target vertices have nonzero weight in the requested Z region")
+
+    center = Vector(((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (z_bot + z_top) / 2.0))
+    size = Vector((max((max_x - min_x) * 1.10, 0.05),
+                   max((max_y - min_y) * 1.10, 0.05),
+                   max((z_top - z_bot) * 1.05, 0.05)))
+    return center, size, buckets
+
+
+def _add_region_group(obj, lattice_name, buckets):
+    # Blender allocates a unique suffix if the suggested name already belongs
+    # to a user's group; do not clear or overwrite that group or Face_Protect.
+    group = obj.vertex_groups.new(name=f"{lattice_name}_Region")
+    try:
+        for level, indices in buckets.items():
+            group.add(indices, level / 1000.0, 'REPLACE')
+    except Exception:
+        obj.vertex_groups.remove(group)
+        raise
+    return group
+
+
+def _resolutions(lattice):
+    return lattice.points_u, lattice.points_v, lattice.points_w
+
+
 def create_region_lattice(
     obj_name: str,
     lattice_name: str = "Head_Lattice",
@@ -37,40 +123,135 @@ def create_region_lattice(
     res_u: int = 5,
     res_v: int = 5,
     res_w: int = 5,
+    falloff_ratio: float = 0.05,
 ):
-    """Create a non-destructive B-spline Lattice wrapping a height ratio of the target object."""
-    obj = bpy.data.objects[obj_name]
-    min_x, max_x, min_y, max_y, min_z, max_z = get_world_bounds(obj)
+    """Create a live B-spline Lattice restricted to the requested world-Z region.
 
-    z_bot = min_z + (max_z - min_z) * z_min_ratio
-    z_top = min_z + (max_z - min_z) * z_max_ratio
+    The separate modifier group is zero outside the region. The inside-only
+    smooth falloff is 5% of mesh height by default, capped at half the region.
+    Repeating an identical request preserves the existing lattice and nudges;
+    use a new name to create a different region/resolution.
+    """
+    lower = _finite_float(z_min_ratio, "z_min_ratio")
+    upper = _finite_float(z_max_ratio, "z_max_ratio")
+    falloff = _finite_float(falloff_ratio, "falloff_ratio")
+    if not 0.0 <= lower < upper <= 1.0:
+        raise ValueError("Require 0 <= z_min_ratio < z_max_ratio <= 1")
+    if not 0.0 <= falloff <= 1.0:
+        raise ValueError("falloff_ratio must be between 0 and 1")
+    resolution = (res_u, res_v, res_w)
+    if any(type(value) is not int or not 1 <= value <= 64 for value in resolution):
+        raise ValueError("Lattice resolutions must be integers between 1 and 64")
+    if not isinstance(lattice_name, str) or not lattice_name.strip():
+        raise ValueError("lattice_name must be a non-empty string")
+    obj = bpy.data.objects.get(obj_name)
+    if obj is None or obj.type != 'MESH' or obj.mode != 'OBJECT':
+        raise ValueError("Target must be a mesh in Object Mode")
+    if obj.data.users > 1:
+        raise ValueError("Make the candidate mesh single-user before creating a lattice")
 
-    center = Vector(((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (z_bot + z_top) / 2.0))
-    size = Vector((
-        max((max_x - min_x) * 1.10, 0.05),
-        max((max_y - min_y) * 1.10, 0.05),
-        max((z_top - z_bot) * 1.05, 0.05),
-    ))
+    config = (lower, upper, falloff)
+    lat_obj = bpy.data.objects.get(lattice_name)
+    mod = obj.modifiers.get(lattice_name)
+    if lat_obj is not None or mod is not None:
+        if (lat_obj is None or lat_obj.type != 'LATTICE' or lat_obj.mode != 'OBJECT'
+                or mod is None or mod.type != 'LATTICE' or mod.object != lat_obj):
+            raise ValueError("Lattice name is already in use; choose a unique lattice_name")
+        if _resolutions(lat_obj.data) != resolution:
+            raise ValueError("Existing lattice resolution differs; choose a new lattice_name")
+        old_config = lat_obj.get(_REGION_CONFIG)
+        if old_config is not None:
+            if (tuple(old_config) != config or not mod.vertex_group
+                    or mod.vertex_group != lat_obj.get(_REGION_GROUP)
+                    or mod.invert_vertex_group or obj.vertex_groups.get(mod.vertex_group) is None):
+                raise ValueError("Existing lattice configuration/group differs; keep it or choose a new lattice_name")
+            return lat_obj
+        # Safely adopt a legacy unweighted lattice only if its existing
+        # transform matches this exact request. Never replace its points or a
+        # manually assigned group, even on a same-named modifier.
+        if mod.vertex_group or mod.invert_vertex_group or lat_obj.parent is not None:
+            raise ValueError("Existing lattice is not an unweighted legacy lattice; choose a new name")
+        center, size, buckets = _region_buckets(obj, lower, upper, falloff)
+        from mathutils import Matrix
+        expected = Matrix.Translation(center) @ Matrix.Diagonal((*size, 1.0))
+        bpy.context.view_layer.update()
+        if any(abs(a - b) > 1e-5 for row_a, row_b in zip(lat_obj.matrix_world, expected)
+               for a, b in zip(row_a, row_b)):
+            raise ValueError("Legacy lattice does not match the requested bounds; choose a new lattice_name")
+        group = _add_region_group(obj, lattice_name, buckets)
+        try:
+            mod.vertex_group = group.name
+            lat_obj[_REGION_CONFIG] = list(config)
+            lat_obj[_REGION_GROUP] = group.name
+        except Exception:
+            mod.vertex_group = ""
+            if _REGION_CONFIG in lat_obj:
+                del lat_obj[_REGION_CONFIG]
+            if _REGION_GROUP in lat_obj:
+                del lat_obj[_REGION_GROUP]
+            obj.vertex_groups.remove(group)
+            raise
+        return lat_obj
 
-    if lattice_name in bpy.data.objects:
-        bpy.data.objects.remove(bpy.data.objects[lattice_name], do_unlink=True)
+    center, size, buckets = _region_buckets(obj, lower, upper, falloff)
+    # Create and wire only new resources; if Blender rejects a resolution or
+    # assignment, roll back those resources without touching user data.
+    lat_data = lat_obj = mod = group = None
+    try:
+        lat_data = bpy.data.lattices.new(lattice_name)
+        lat_data.points_u, lat_data.points_v, lat_data.points_w = resolution
+        if _resolutions(lat_data) != resolution:
+            raise ValueError("Blender cannot represent the requested lattice resolution")
+        lat_data.interpolation_type_u = 'KEY_BSPLINE'
+        lat_data.interpolation_type_v = 'KEY_BSPLINE'
+        lat_data.interpolation_type_w = 'KEY_BSPLINE'
+        lat_obj = bpy.data.objects.new(lattice_name, lat_data)
+        if lat_obj.name != lattice_name:
+            raise ValueError("Blender changed the lattice name; choose a shorter unique name")
+        bpy.context.collection.objects.link(lat_obj)
+        lat_obj.location = center
+        lat_obj.scale = size
+        group = _add_region_group(obj, lattice_name, buckets)
+        mod = obj.modifiers.new(name=lattice_name, type='LATTICE')
+        mod.object = lat_obj
+        mod.vertex_group = group.name
+        lat_obj[_REGION_CONFIG] = list(config)
+        lat_obj[_REGION_GROUP] = group.name
+        return lat_obj
+    except Exception:
+        if mod is not None:
+            obj.modifiers.remove(mod)
+        if group is not None:
+            obj.vertex_groups.remove(group)
+        if lat_obj is not None:
+            bpy.data.objects.remove(lat_obj, do_unlink=True)
+        if lat_data is not None:
+            bpy.data.lattices.remove(lat_data)
+        raise
 
-    lat_data = bpy.data.lattices.new(lattice_name)
-    lat_data.points_u = res_u
-    lat_data.points_v = res_v
-    lat_data.points_w = res_w
-    lat_data.interpolation_type_u = 'KEY_BSPLINE'
-    lat_data.interpolation_type_v = 'KEY_BSPLINE'
-    lat_data.interpolation_type_w = 'KEY_BSPLINE'
 
-    lat_obj = bpy.data.objects.new(lattice_name, lat_data)
-    bpy.context.collection.objects.link(lat_obj)
-    lat_obj.location = center
-    lat_obj.scale = size
+def _checked_indices(values, limit, label):
+    try:
+        indices = list(values)
+    except TypeError as exc:
+        raise ValueError(f"{label} must contain integer indices") from exc
+    if any(type(value) is not int or not 0 <= value < limit for value in indices):
+        raise ValueError(f"{label} must contain integers in [0, {limit - 1}]")
+    return set(indices)
 
-    mod = obj.modifiers.get(lattice_name) or obj.modifiers.new(name=lattice_name, type='LATTICE')
-    mod.object = lat_obj
-    return lat_obj
+
+def _nudge_inputs(lattice_name, u_indices, v_indices, w_indices, delta_x, delta_y, delta_z):
+    lat_obj = bpy.data.objects.get(lattice_name)
+    if lat_obj is None or lat_obj.type != 'LATTICE' or lat_obj.mode != 'OBJECT':
+        raise ValueError("Target must be a lattice in Object Mode")
+    lat = lat_obj.data
+    ru, rv, rw = _resolutions(lat)
+    u = _checked_indices(u_indices, ru, "u_indices")
+    v = _checked_indices(v_indices, rv, "v_indices")
+    w = _checked_indices(w_indices, rw, "w_indices")
+    dx, dy, dz = (_finite_float(delta_x, "delta_x"), _finite_float(delta_y, "delta_y"),
+                  _finite_float(delta_z, "delta_z"))
+    return lat, u, v, w, dx, dy, dz
 
 
 def symmetric_nudge_lattice(
@@ -82,32 +263,28 @@ def symmetric_nudge_lattice(
     delta_y: float = 0.0,
     delta_z: float = 0.0,
 ):
-    """Symmetrically nudge lattice control points across X (u-axis). Recommended step: 0.01 ~ 0.04."""
-    lat_obj = bpy.data.objects[lattice_name]
-    lat = lat_obj.data
-    ru, rv, rw = lat.points_u, lat.points_v, lat.points_w
+    """Apply mirrored increments; self-mirroring center points never move in X.
 
-    def idx(u, v, w):
-        return w * (ru * rv) + v * ru + u
-
-    visited = set()
-    for w in w_indices:
-        for v in v_indices:
-            for u in u_indices:
-                if (u, v, w) not in visited:
-                    p = lat.points[idx(u, v, w)]
-                    p.co_deform.x += delta_x
-                    p.co_deform.y += delta_y
-                    p.co_deform.z += delta_z
-                    visited.add((u, v, w))
-
-                mirror_u = (ru - 1) - u
-                if (mirror_u, v, w) not in visited:
-                    mp = lat.points[idx(mirror_u, v, w)]
-                    mp.co_deform.x -= delta_x
-                    mp.co_deform.y += delta_y
-                    mp.co_deform.z += delta_z
-                    visited.add((mirror_u, v, w))
+    A selected side receives +delta_x, its opposite receives -delta_x. If
+    both sides are selected, lower U is the driver, independent of input order.
+    Existing offsets from deliberate asymmetric edits are not reset.
+    """
+    lat, us, vs, ws, dx, dy, dz = _nudge_inputs(
+        lattice_name, u_indices, v_indices, w_indices, delta_x, delta_y, delta_z)
+    ru, rv, _ = _resolutions(lat)
+    for w in ws:
+        for v in vs:
+            for u in sorted(us):
+                mirror_u = ru - 1 - u
+                if mirror_u < u and mirror_u in us:
+                    continue  # pair was already handled by its lower-U driver
+                p = lat.points[w * ru * rv + v * ru + u]
+                if mirror_u == u:
+                    p.co_deform += Vector((0.0, dy, dz))
+                else:
+                    p.co_deform += Vector((dx, dy, dz))
+                    mirror = lat.points[w * ru * rv + v * ru + mirror_u]
+                    mirror.co_deform += Vector((-dx, dy, dz))
 
 
 def nudge_lattice_points(
@@ -119,21 +296,14 @@ def nudge_lattice_points(
     delta_y: float = 0.0,
     delta_z: float = 0.0,
 ):
-    """Asymmetric nudge for hair bangs, side accessories, or one-sided contour fixes."""
-    lat_obj = bpy.data.objects[lattice_name]
-    lat = lat_obj.data
-    ru, rv, rw = lat.points_u, lat.points_v, lat.points_w
-
-    def idx(u, v, w):
-        return w * (ru * rv) + v * ru + u
-
-    for w in w_indices:
-        for v in v_indices:
-            for u in u_indices:
-                p = lat.points[idx(u, v, w)]
-                p.co_deform.x += delta_x
-                p.co_deform.y += delta_y
-                p.co_deform.z += delta_z
+    """Asymmetric nudge; validate all indices before moving any points."""
+    lat, us, vs, ws, dx, dy, dz = _nudge_inputs(
+        lattice_name, u_indices, v_indices, w_indices, delta_x, delta_y, delta_z)
+    ru, rv, _ = _resolutions(lat)
+    for w in ws:
+        for v in vs:
+            for u in us:
+                lat.points[w * ru * rv + v * ru + u].co_deform += Vector((dx, dy, dz))
 
 
 def setup_ortho_verify_cameras(obj_name: str, front_axis: str = "-Y", face_z_ratio: float = 0.86):

@@ -17,7 +17,7 @@
    - 内置 `scripts/aesthetic_inspector.py`：一键检查悬浮噪点、地面贴合、UV 零面积面、色彩空间错误、单材质综合症，并在单次调用内批量渲染多机位诊断图。
 
 3. **`tripo-blender-contour-refine`（非破坏性精修执行器）**
-   - 禁止直接改面部顶点坐标或全局 `Smooth/Remesh`，通过 `Face_Protect` 顶点组 + B-Spline `LATTICE` 对称微调保护 8K UV。
+   - 禁止直接改面部顶点坐标或全局 `Smooth/Remesh`，通过 `Face_Protect` 顶点组 + B-Spline `LATTICE` 对称微调保护 8K UV。区域晶格使用独立的顶点权重，范围外顶点不受该晶格影响；对称移动不会改变中心轴的 X 坐标。
    - 内置 `scripts/lattice_tuner.py` 与 `scripts/texture_material_kit.py`：提供正交四视图 + 4 组 85mm 局部特写相机、中性光/掠射高光切换、色彩空间自动修复与分区域 PBR 预设。
 
 ---
@@ -39,7 +39,7 @@ tripo-blender-aesthetic-skills/
 ## 快速安装（Windows PowerShell）
 
 ```powershell
-git clone [https://github.com/overflowofedge/tripo-blender-aesthetic-skills.git](https://github.com/overflowofedge/tripo-blender-aesthetic-skills.git)
+git clone https://github.com/overflowofedge/tripo-blender-aesthetic-skills.git
 cd tripo-blender-aesthetic-skills
 .\install.ps1
 ```
@@ -56,3 +56,15 @@ cd tripo-blender-aesthetic-skills
   `使用 $3d-visual-aesthetic-critic 检查当前模型的比例、结构面、UV 与材质问题，给出 P0-P3 修复方案。`
 - **单独做晶格轮廓与材质精修**：
   `使用 $tripo-blender-contour-refine 架设正交与特写相机，用 Lattice 对照四视图微调轮廓并优化眼神光与皮肤质感。`
+
+## 晶格回归测试（无需模型、GPU 或 MCP）
+
+在仓库根目录使用 Blender 的命令行运行：
+
+```powershell
+blender --background --factory-startup --python-exit-code 1 --python tests/test_lattice_tuner.py
+```
+
+测试基于合成网格，验证区域外顶点零位移、范围内晶格生效、UV/原始顶点坐标不变、对称中心轴、重复调用和非法参数。实际角色仍需要按技能流程进行四视图、贴图和材质验收。
+
+已安装旧版技能的用户可在仓库执行 `git pull` 后重新运行 `install.ps1`。已有晶格在名称、连接、分辨率和几何边界都与新请求一致且未设置手工权重组时，可通过相同调用补充区域权重并保留原控制点；其他情况不会覆盖已有晶格，需使用新名称或先在副本中检查。
