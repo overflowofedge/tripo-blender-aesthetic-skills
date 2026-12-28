@@ -47,8 +47,8 @@ Do **not** evaluate success by facial likeness alone. A faithful character requi
 - Use `scripts/lattice_tuner.py` via Blender MCP:
   1. **Overall Body & Proportions first**: Create `Body_Lattice` (`z_min_ratio=0.0, z_max_ratio=1.0` or `0.0~0.75`) to align head-to-body ratio, shoulder width/slope, waist-to-hip ratio, limb thickness, and garment hem silhouette against all four ortho views.
   2. **Head & Face second**: Create `Head_Lattice` (`z_min_ratio=0.72, z_max_ratio=1.0, res_u=5, res_v=5, res_w=5`) for jawline, cheekbones, nose bridge, brow/forehead, and cranium volume.
-  3. Use `KEY_BSPLINE` interpolation on all lattice axes for smooth falloff.
-  4. Apply symmetric adjustments with `symmetric_nudge_lattice(...)` in small steps (`0.01 ~ 0.04`). For asymmetric hair parts, bangs, or props, use `nudge_lattice_points(...)`.
+  3. Use `KEY_BSPLINE` interpolation on all lattice axes. `create_region_lattice(...)` creates a **separate region vertex group** for the modifier; only vertices within the original mesh’s world-Z ratios can move. The default inside-only smooth falloff is 5% of total height (`falloff_ratio=0.05`, capped at half the region); exterior endpoints stay fully weighted. Do not overwrite `Face_Protect`. Make the duplicated candidate mesh single-user first. An identical repeated request preserves existing lattice controls; use a different `lattice_name` for changed bounds/resolution/falloff.
+  4. Apply symmetric adjustments with `symmetric_nudge_lattice(...)` in small steps (`0.01 ~ 0.04`). For symmetric moves, a selected side receives positive `delta_x` and its mirror the negative increment; if both sides are selected, the lower-U side is the driver regardless of order. Self-mirroring center points receive Y/Z only, not X. For asymmetric hair parts, bangs, or props, use `nudge_lattice_points(...)`.
 - **Do not apply (`modifier_apply`) the Lattice immediately**—keep it live (or driven by Lattice Shape Keys) until full-body visual comparison passes.
 
 ### 4. High-Definition Texture Restoration & Artifact Repair
